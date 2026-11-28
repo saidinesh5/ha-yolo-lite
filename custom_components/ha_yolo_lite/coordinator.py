@@ -472,11 +472,13 @@ class AsyncYoloCoordinator:
                 self._notify_listeners()
                 return result
             except Exception as exc:
+                prev_error = self.last_error
+                err_msg = str(exc)
                 self._consecutive_errors += 1
-                self.last_error = str(exc)
-                if self._consecutive_errors == 1:
-                    _LOGGER.warning("ha-yolo-lite [%s] scan error: %s", self.name, exc)
+                self.last_error = err_msg
+                if self._consecutive_errors == 1 or err_msg != prev_error:
+                    _LOGGER.warning("ha-yolo-lite [%s] scan error: %s", self.name, err_msg)
                 else:
-                    _LOGGER.debug("ha-yolo-lite [%s] scan error: %s", self.name, exc)
+                    _LOGGER.debug("ha-yolo-lite [%s] scan error: %s", self.name, err_msg)
                 self._notify_listeners()
                 return None

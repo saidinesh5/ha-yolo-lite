@@ -6,6 +6,6 @@
   "dependencies": ["camera", "file_upload", "http", "panel_custom"],
   "documentation": "https://github.com/ultralytics/ultralytics",
   "iot_class": "local_polling",
-  "requirements": [],
+  "requirements": ["numpy>=1.26.0", "onnxruntime>=1.17.0"],
   "version": "1.0.0"
 }

@@ -254,6 +254,45 @@ class TestHaYoloLite(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(resp["person_detected"])
             self.assertEqual(resp["rss_mb"], 22.5)
 
+    def test_real_snapshot_jpg_onnx_detection(self) -> None:
+        """End-to-end detection test on object-detection/snapshot.jpg using yolov8n_scanout_int8.onnx."""
+        try:
+            import onnxruntime  # noqa: F401
+        except ImportError:
+            self.skipTest("onnxruntime not installed in this Python environment")
+
+        od_dir = Path(__file__).resolve().parents[2] / "object-detection"
+        img_path = od_dir / "snapshot.jpg"
+        model_path = od_dir / "yolov8n_scanout_int8.onnx"
+        if not img_path.exists() or not model_path.exists():
+            self.skipTest(f"Sample image or ONNX model missing ({img_path}, {model_path})")
+
+        jpeg = img_path.read_bytes()
+        det = YoloLiteDetector(str(model_path), backend="onnx", num_threads=2)
+        det.load()
+        try:
+            res = det.detect_bytes(
+                jpeg,
+                target_class_ids={0, 1, 2, 3, 5, 7},
+                confidence_threshold=0.30,
+            )
+            summary = [
+                f"{d.class_name}({d.confidence:.2f})@[{d.x1:.2f},{d.y1:.2f},{d.x2:.2f},{d.y2:.2f}]"
+                for d in res.detections
+            ]
+            print(
+                f"\n[snapshot.jpg] {res.orig_width}x{res.orig_height}, "
+                f"{res.inference_ms:.1f}ms, RSS={res.rss_mb:.1f}MB -> {summary}"
+            )
+            self.assertGreaterEqual(len(res.detections), 1)
+            self.assertTrue(res.vehicle_detected)
+            self.assertIn("car", [d.class_name for d in res.detections])
+
+            annotated = annotate_jpeg(jpeg, res.detections)
+            self.assertTrue(annotated.startswith(b"\xff\xd8"))
+        finally:
+            det.unload()
+
 
 if __name__ == "__main__":
     unittest.main()
