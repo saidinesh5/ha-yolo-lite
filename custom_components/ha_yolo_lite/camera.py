@@ -61,4 +61,11 @@ class YoloAnnotatedCamera(Camera):
     async def async_camera_image(
         self, width: int | None = None, height: int | None = None
     ) -> bytes | None:
-        return self._coordinator.last_annotated_jpeg
+        if self._coordinator.last_annotated_jpeg is not None:
+            return self._coordinator.last_annotated_jpeg
+        if self._coordinator.last_raw_jpeg is not None:
+            return self._coordinator.last_raw_jpeg
+        try:
+            return await self._coordinator._fetch_snapshot_bytes()
+        except Exception:
+            return None

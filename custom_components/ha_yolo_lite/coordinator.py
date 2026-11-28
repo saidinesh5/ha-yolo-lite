@@ -112,6 +112,7 @@ class AsyncYoloCoordinator:
         self._state_listeners: set[Callable[[], None]] = set()
 
         self.last_result: Optional[DetectionResult] = None
+        self.last_raw_jpeg: Optional[bytes] = None
         self.last_annotated_jpeg: Optional[bytes] = None
         self.last_scan_epoch: float = 0.0
         self.last_error: str = ""
@@ -390,6 +391,7 @@ class AsyncYoloCoordinator:
                 jpeg_bytes = await self._fetch_snapshot_bytes()
                 if not jpeg_bytes:
                     raise RuntimeError("Empty snapshot received")
+                self.last_raw_jpeg = jpeg_bytes
 
                 if self.subprocess_mode:
                     result = await self._run_inference_subprocess(jpeg_bytes)
@@ -402,11 +404,15 @@ class AsyncYoloCoordinator:
                 self._consecutive_errors = 0
 
                 if self.annotate_image:
-                    loop = asyncio.get_running_loop()
-                    roi_obj = parse_roi(self.roi_spec)
-                    self.last_annotated_jpeg = await loop.run_in_executor(
-                        None, annotate_jpeg, jpeg_bytes, result.detections, roi_obj
-                    )
+                    if result.detections:
+                        loop = asyncio.get_running_loop()
+                        roi_obj = parse_roi(self.roi_spec)
+                        self.last_annotated_jpeg = await loop.run_in_executor(
+                            None, annotate_jpeg, jpeg_bytes, result.detections, roi_obj
+                        )
+                    else:
+                        # Zero-copy passthrough when no target objects are detected
+                        self.last_annotated_jpeg = jpeg_bytes
 
                 self._notify_listeners()
                 return result
