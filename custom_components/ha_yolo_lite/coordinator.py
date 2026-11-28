@@ -234,6 +234,15 @@ class AsyncYoloCoordinator:
 
     async def async_start(self) -> None:
         self._stopped = False
+        _LOGGER.debug(
+            "ha-yolo-lite [%s] starting (camera=%s, url=%s, poll=%ss, model=%s, subprocess=%s)",
+            self.name,
+            self.camera_entity or "-",
+            self.snapshot_url or "-",
+            self.poll_interval,
+            self.model_path,
+            self.subprocess_mode,
+        )
         if self.poll_interval > 0:
             self._poll_task = asyncio.create_task(self._poll_loop())
         self._notify_listeners()
@@ -405,14 +414,32 @@ class AsyncYoloCoordinator:
     async def async_scan_once(self) -> Optional[DetectionResult]:
         """Fetch one snapshot and run YOLO detection."""
         if not self._enabled or self._stopped:
+            _LOGGER.debug(
+                "ha-yolo-lite [%s] scan skipped (enabled=%s, stopped=%s)",
+                self.name,
+                self._enabled,
+                self._stopped,
+            )
             return None
 
         async with self._scan_lock:
             try:
+                _LOGGER.debug(
+                    "ha-yolo-lite [%s] fetching snapshot (camera=%s, url=%s)",
+                    self.name,
+                    self.camera_entity or "-",
+                    self.snapshot_url or "-",
+                )
                 jpeg_bytes = await self._fetch_snapshot_bytes()
                 if not jpeg_bytes:
                     raise RuntimeError("Empty snapshot received")
                 self.last_raw_jpeg = jpeg_bytes
+                _LOGGER.debug(
+                    "ha-yolo-lite [%s] fetched %d bytes; running inference (subprocess=%s)",
+                    self.name,
+                    len(jpeg_bytes),
+                    self.subprocess_mode,
+                )
 
                 if self.subprocess_mode:
                     result = await self._run_inference_subprocess(jpeg_bytes)
@@ -423,6 +450,13 @@ class AsyncYoloCoordinator:
                 self.last_scan_epoch = time.time()
                 self.last_error = ""
                 self._consecutive_errors = 0
+                _LOGGER.debug(
+                    "ha-yolo-lite [%s] scan OK: %d detections in %.1f ms (RSS=%.1f MB)",
+                    self.name,
+                    len(result.detections),
+                    result.inference_ms,
+                    result.rss_mb,
+                )
 
                 if self.annotate_image:
                     if result.detections:
