@@ -1,0 +1,10 @@
+scan_now:
+  name: Run Detection Now
+  description: Trigger an immediate YOLO object detection scan on one or all configured ha-yolo-lite cameras.
+  fields:
+    entry_id:
+      name: Config Entry ID
+      description: Optional specific ha-yolo-lite config entry ID (omit to scan all enabled entries).
+      required: false
+      selector:
+        text:
