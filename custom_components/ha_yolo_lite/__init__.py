@@ -9,8 +9,6 @@ from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, ServiceCall
 
 from .const import DOMAIN
-from .coordinator import AsyncYoloCoordinator
-from .roi_ui import async_register_roi_panel
 
 _LOGGER = logging.getLogger(__name__)
 PLATFORMS: list[Platform] = [
@@ -25,6 +23,9 @@ _PANEL_REGISTERED_KEY = "_panel_registered"
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up ha-yolo-lite from a config entry."""
+    from .coordinator import AsyncYoloCoordinator
+    from .roi_ui import async_register_roi_panel
+
     domain_data = hass.data.setdefault(DOMAIN, {})
     merged = {**entry.data, **entry.options}
     coordinator = AsyncYoloCoordinator(hass, merged)

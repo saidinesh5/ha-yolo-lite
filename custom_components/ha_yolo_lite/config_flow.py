@@ -1,12 +1,16 @@
 """Config Flow & Options Flow Wizard for ha-yolo-lite."""
 from __future__ import annotations
 
+import logging
 import os
+from pathlib import Path
+import shutil
 from typing import Any
 
 import voluptuous as vol
 from homeassistant import config_entries
-from homeassistant.core import callback
+from homeassistant.components.file_upload import process_uploaded_file
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.data_entry_flow import FlowResult
 from homeassistant.helpers import selector
 
@@ -18,6 +22,7 @@ from .const import (
     CONF_CLASSES,
     CONF_CONFIDENCE,
     CONF_IOU_THRESHOLD,
+    CONF_MODEL_FILE,
     CONF_MODEL_PATH,
     CONF_NAME,
     CONF_NUM_THREADS,
@@ -48,15 +53,18 @@ from .roi import parse_roi
 
 
 def _build_schema(defaults: dict[str, Any]) -> vol.Schema:
+    cam_default = str(defaults.get(CONF_CAMERA_ENTITY, "") or "").strip()
+    cam_key = (
+        vol.Optional(CONF_CAMERA_ENTITY, description={"suggested_value": cam_default})
+        if cam_default
+        else vol.Optional(CONF_CAMERA_ENTITY)
+    )
     return vol.Schema(
         {
             vol.Required(
                 CONF_NAME, default=defaults.get(CONF_NAME, DEFAULT_NAME)
             ): str,
-            vol.Optional(
-                CONF_CAMERA_ENTITY,
-                default=defaults.get(CONF_CAMERA_ENTITY, ""),
-            ): selector.EntitySelector(
+            cam_key: selector.EntitySelector(
                 selector.EntitySelectorConfig(domain="camera")
             ),
             vol.Optional(
@@ -73,7 +81,10 @@ def _build_schema(defaults: dict[str, Any]) -> vol.Schema:
                 CONF_POLL_INTERVAL,
                 default=int(defaults.get(CONF_POLL_INTERVAL, DEFAULT_POLL_INTERVAL)),
             ): vol.All(int, vol.Range(min=0, max=3600)),
-            vol.Required(
+            vol.Optional(CONF_MODEL_FILE): selector.FileSelector(
+                selector.FileSelectorConfig(accept=".tflite,.onnx")
+            ),
+            vol.Optional(
                 CONF_MODEL_PATH,
                 default=defaults.get(CONF_MODEL_PATH, DEFAULT_MODEL_PATH),
             ): str,
@@ -136,20 +147,62 @@ def _build_schema(defaults: dict[str, Any]) -> vol.Schema:
     )
 
 
+_LOGGER = logging.getLogger(__name__)
+_ALLOWED_MODEL_EXTS = {".tflite", ".onnx"}
+
+
+def _save_uploaded_model(hass: HomeAssistant, file_id: str) -> str:
+    """Copy an uploaded .tflite/.onnx file into <HA_CONFIG>/www/models/."""
+    with process_uploaded_file(hass, file_id) as uploaded_path:
+        safe_name = Path(uploaded_path.name).name
+        ext = Path(safe_name).suffix.lower()
+        if ext not in _ALLOWED_MODEL_EXTS:
+            raise ValueError(f"Unsupported model extension: {ext}")
+        models_dir = Path(hass.config.path("www", "models"))
+        models_dir.mkdir(parents=True, exist_ok=True)
+        dest = models_dir / safe_name
+        shutil.copy2(uploaded_path, dest)
+        return str(dest)
+
+
 def _validate_input(user_input: dict[str, Any]) -> dict[str, str]:
     errors: dict[str, str] = {}
-    cam = str(user_input.get(CONF_CAMERA_ENTITY, "")).strip()
-    url = str(user_input.get(CONF_SNAPSHOT_URL, "")).strip()
+    cam = str(user_input.get(CONF_CAMERA_ENTITY, "") or "").strip()
+    url = str(user_input.get(CONF_SNAPSHOT_URL, "") or "").strip()
     if not cam and not url:
         errors["base"] = "missing_source"
     try:
         parse_roi(user_input.get(CONF_ROI, ""))
     except ValueError:
         errors[CONF_ROI] = "invalid_roi"
-    model_path = str(user_input.get(CONF_MODEL_PATH, "")).strip()
+    model_path = str(user_input.get(CONF_MODEL_PATH, "") or "").strip()
     if not model_path or not os.path.exists(model_path):
         errors[CONF_MODEL_PATH] = "model_not_found"
     return errors
+
+
+async def _prepare_and_validate(
+    hass: HomeAssistant, user_input: dict[str, Any]
+) -> tuple[dict[str, Any], dict[str, str]]:
+    cleaned = dict(user_input)
+    uploaded_id = cleaned.pop(CONF_MODEL_FILE, None)
+    errors: dict[str, str] = {}
+
+    if uploaded_id:
+        try:
+            saved_path = await hass.async_add_executor_job(
+                _save_uploaded_model, hass, str(uploaded_id)
+            )
+            cleaned[CONF_MODEL_PATH] = saved_path
+        except ValueError:
+            errors[CONF_MODEL_FILE] = "invalid_model_file"
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.error("Failed to save uploaded YOLO model: %s", exc)
+            errors[CONF_MODEL_FILE] = "upload_failed"
+
+    if not errors:
+        errors = _validate_input(cleaned)
+    return cleaned, errors
 
 
 class HaYoloLiteConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -168,16 +221,18 @@ class HaYoloLiteConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
         errors: dict[str, str] = {}
+        defaults: dict[str, Any] = {}
         if user_input is not None:
-            errors = _validate_input(user_input)
+            cleaned, errors = await _prepare_and_validate(self.hass, user_input)
+            defaults = cleaned
             if not errors:
                 return self.async_create_entry(
-                    title=user_input[CONF_NAME], data=user_input
+                    title=cleaned[CONF_NAME], data=cleaned
                 )
 
         return self.async_show_form(
             step_id="user",
-            data_schema=_build_schema(user_input or {}),
+            data_schema=_build_schema(defaults),
             errors=errors,
         )
 
@@ -194,10 +249,10 @@ class HaYoloLiteOptionsFlow(config_entries.OptionsFlow):
         errors: dict[str, str] = {}
         merged = {**self._entry.data, **self._entry.options}
         if user_input is not None:
-            errors = _validate_input(user_input)
+            cleaned, errors = await _prepare_and_validate(self.hass, user_input)
             if not errors:
-                return self.async_create_entry(title="", data=user_input)
-            merged.update(user_input)
+                return self.async_create_entry(title="", data=cleaned)
+            merged.update(cleaned)
 
         return self.async_show_form(
             step_id="init",

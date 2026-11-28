@@ -3,9 +3,9 @@
   "name": "YOLO Lite Object Detection (CPU / Low-RAM)",
   "codeowners": [],
   "config_flow": true,
-  "dependencies": ["camera", "http", "panel_custom"],
+  "dependencies": ["camera", "file_upload", "http", "panel_custom"],
   "documentation": "https://github.com/ultralytics/ultralytics",
   "iot_class": "local_polling",
-  "requirements": ["ai-edge-litert>=1.0.1"],
+  "requirements": [],
   "version": "1.0.0"
 }

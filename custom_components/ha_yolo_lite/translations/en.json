@@ -3,14 +3,15 @@
     "step": {
       "user": {
         "title": "YOLO Lite Object Detection Setup",
-        "description": "Configure ultra-lightweight CPU YOLOv8/v11 detection (TFLite / ONNX) designed to stay under 25-50 MB RAM.",
+        "description": "Configure ultra-lightweight CPU YOLOv8/v11 detection (TFLite / ONNX) designed to stay under 25-50 MB RAM. Upload a .tflite/.onnx model directly or point to an existing file path.",
         "data": {
           "name": "Detector Name",
           "camera_entity": "Source Home Assistant Camera (optional)",
           "snapshot_url": "Direct Snapshot URL (optional, used if no camera selected)",
           "snapshot_interval": "Source Snapshot Interval (seconds; 0 = auto-deduce from camera)",
           "poll_interval": "Polling Duration (seconds; 0 = manual scan_now service only)",
-          "model_path": "Path to .tflite or .onnx YOLOv8/v11 Model",
+          "model_file": "Upload YOLOv8/v11 Model (.tflite or .onnx)",
+          "model_path": "Or Existing Model File Path (auto-filled when uploading)",
           "runtime_backend": "Inference Runtime (auto, tflite, onnx)",
           "num_threads": "CPU Threads",
           "classes": "YOLO Classes of Interest (default: People & Vehicles)",
@@ -26,21 +27,24 @@
     "error": {
       "missing_source": "Select a Source Home Assistant Camera or enter a Snapshot URL.",
       "invalid_roi": "Invalid Area of Interest. Use 'x1, y1, x2, y2' (0.0-1.0) or polygon 'x1,y1; x2,y2; x3,y3'.",
-      "model_not_found": "Model file not found at that path."
+      "model_not_found": "Model file not found at that path. Upload a .tflite/.onnx file above or provide a valid path.",
+      "invalid_model_file": "Unsupported model file. Please upload a .tflite or .onnx file.",
+      "upload_failed": "Failed to save the uploaded model file. Check Home Assistant logs for details."
     }
   },
   "options": {
     "step": {
       "init": {
         "title": "YOLO Lite Options",
-        "description": "Update polling interval, target classes, Area of Interest (ROI), or runtime settings.",
+        "description": "Update polling interval, upload a new model, or adjust target classes, Area of Interest (ROI), and runtime settings.",
         "data": {
           "name": "Detector Name",
           "camera_entity": "Source Home Assistant Camera (optional)",
           "snapshot_url": "Direct Snapshot URL (optional)",
           "snapshot_interval": "Source Snapshot Interval (seconds; 0 = auto-deduce)",
           "poll_interval": "Polling Duration (seconds; 0 = manual only)",
-          "model_path": "Path to .tflite or .onnx YOLOv8/v11 Model",
+          "model_file": "Upload New YOLOv8/v11 Model (.tflite or .onnx, optional)",
+          "model_path": "Model File Path (.tflite or .onnx)",
           "runtime_backend": "Inference Runtime (auto, tflite, onnx)",
           "num_threads": "CPU Threads",
           "classes": "YOLO Classes of Interest",
@@ -48,10 +52,17 @@
           "iou_threshold": "NMS IoU Threshold",
           "roi": "Area of Interest (normalized 0.0-1.0)",
           "roi_mode": "Area of Interest Mode ('filter' or 'crop')",
-          "subprocess_mode": "Isolated Subprocess Mode (0 MB idle RAM)",
+          "subprocess_mode": "Persistent Isolated Worker Process (pre-allocated flat RAM)",
           "annotate_image": "Expose Annotated Detection Preview Camera"
         }
       }
+    },
+    "error": {
+      "missing_source": "Select a Source Home Assistant Camera or enter a Snapshot URL.",
+      "invalid_roi": "Invalid Area of Interest. Use 'x1, y1, x2, y2' (0.0-1.0) or polygon 'x1,y1; x2,y2; x3,y3'.",
+      "model_not_found": "Model file not found at that path. Upload a .tflite/.onnx file above or provide a valid path.",
+      "invalid_model_file": "Unsupported model file. Please upload a .tflite or .onnx file.",
+      "upload_failed": "Failed to save the uploaded model file. Check Home Assistant logs for details."
     }
   }
 }

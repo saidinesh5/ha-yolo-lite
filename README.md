@@ -30,7 +30,7 @@ yolo export model=yolov8n.pt format=tflite int8=True imgsz=320
 yolo export model=yolov8n.pt format=tflite int8=True imgsz=640
 ```
 
-Copy the resulting `.tflite` (or `.onnx`) file to `/config/www/models/yolov8n_int8.tflite` in Home Assistant.
+You can **upload the resulting `.tflite` or `.onnx` file directly in the Home Assistant Setup/Options Wizard** (it is saved automatically to `/config/www/models/`), or manually copy it to `/config/www/models/yolov8n_int8.tflite`.
 
 ## Installation
 
