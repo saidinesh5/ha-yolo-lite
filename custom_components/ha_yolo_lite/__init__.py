@@ -16,6 +16,7 @@ PLATFORMS: list[Platform] = [
     Platform.SENSOR,
     Platform.CAMERA,
     Platform.SWITCH,
+    Platform.BUTTON,
 ]
 _SERVICE_REGISTERED_KEY = "_service_registered"
 _PANEL_REGISTERED_KEY = "_panel_registered"

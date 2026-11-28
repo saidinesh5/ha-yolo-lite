@@ -254,6 +254,8 @@ class AsyncYoloCoordinator:
         self._notify_listeners()
 
     async def _poll_loop(self) -> None:
+        # Brief grace delay on startup so source cameras (e.g. P2P proxies) finish initializing
+        await asyncio.sleep(5.0)
         while not self._stopped:
             interval = self.deduce_effective_poll_interval()
             if interval <= 0:
@@ -264,20 +266,39 @@ class AsyncYoloCoordinator:
             await asyncio.sleep(interval)
 
     async def _fetch_snapshot_bytes(self) -> Optional[bytes]:
+        cam_err: Optional[Exception] = None
         # 1. Preferred: read directly from another Home Assistant Camera entity
         if self.camera_entity and self.hass is not None:
             from homeassistant.components.camera import async_get_image
 
-            image = await async_get_image(self.hass, self.camera_entity, timeout=15)
-            return image.content if image and image.content else None
+            try:
+                image = await async_get_image(self.hass, self.camera_entity, timeout=30)
+                if image and image.content:
+                    return image.content
+                cam_err = RuntimeError("Camera returned empty image")
+            except Exception as exc:  # noqa: BLE001
+                cam_err = exc
 
-        # 2. Direct HTTP Snapshot URL
+            # Fall back to direct snapshot_url if configured
+            if not self.snapshot_url:
+                st = self.hass.states.get(self.camera_entity)
+                extra = ""
+                if st is None:
+                    extra = f" (entity '{self.camera_entity}' not found)"
+                else:
+                    last_err = st.attributes.get("last_error")
+                    extra = f" (camera state={st.state}" + (
+                        f", last_error={last_err}" if last_err else ""
+                    ) + ")"
+                raise RuntimeError(f"{cam_err}{extra}") from cam_err
+
+        # 2. Direct HTTP Snapshot URL (or fallback if camera_entity failed)
         if self.snapshot_url:
             if self.hass is not None:
                 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
                 session = async_get_clientsession(self.hass)
-                async with session.get(self.snapshot_url, timeout=15) as resp:
+                async with session.get(self.snapshot_url, timeout=30) as resp:
                     if resp.status != 200:
                         raise RuntimeError(f"Snapshot URL returned HTTP {resp.status}")
                     return await resp.read()
@@ -287,7 +308,7 @@ class AsyncYoloCoordinator:
                 loop = asyncio.get_running_loop()
 
                 def _get() -> bytes:
-                    with urllib.request.urlopen(self.snapshot_url, timeout=15) as r:
+                    with urllib.request.urlopen(self.snapshot_url, timeout=30) as r:
                         return r.read()
 
                 return await loop.run_in_executor(None, _get)

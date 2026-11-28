@@ -19,6 +19,7 @@ A minimal-memory Home Assistant custom integration for running **YOLOv8 / YOLOv1
   - **Sensors**: `Target Count` (with full `detections` JSON & `counts_by_class` attributes), `Inference Time (ms)`, `Worker Memory (RSS MB)`
   - **Camera**: `Annotated` preview camera showing the ROI and detected bounding boxes
   - **Switch**: `Detection Enabled` switch to pause/resume polling cleanly
+  - **Button**: `Scan Now` button to manually fetch a snapshot and run detection on demand (also available via `ha_yolo_lite.scan_now` service)
 
 ## Exporting a Tiny INT8 YOLOv8n / YOLO11n Model (~3 MB)
 
