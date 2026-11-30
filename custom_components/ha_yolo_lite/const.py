@@ -8,24 +8,14 @@ CONF_CAMERA_ENTITY = "camera_entity"
 CONF_SNAPSHOT_URL = "snapshot_url"
 CONF_SNAPSHOT_INTERVAL = "snapshot_interval"
 CONF_POLL_INTERVAL = "poll_interval"
-CONF_MODEL_FILE = "model_file"
-CONF_MODEL_PATH = "model_path"
-CONF_RUNTIME_BACKEND = "runtime_backend"
-CONF_NUM_THREADS = "num_threads"
+CONF_SIDECAR_URL = "sidecar_url"
 CONF_CLASSES = "classes"
 CONF_CONFIDENCE = "confidence"
 CONF_IOU_THRESHOLD = "iou_threshold"
 CONF_ROI = "roi"
 CONF_ROI_MODE = "roi_mode"
-CONF_SUBPROCESS_MODE = "subprocess_mode"
 CONF_ANNOTATE_IMAGE = "annotate_image"
 CONF_ENABLED = "enabled"
-
-# Runtime backends
-BACKEND_AUTO = "auto"
-BACKEND_TFLITE = "tflite"
-BACKEND_ONNX = "onnx"
-BACKEND_CHOICES = [BACKEND_AUTO, BACKEND_TFLITE, BACKEND_ONNX]
 
 # ROI modes
 ROI_MODE_FILTER = "filter"  # Run on full image, keep detections whose bottom-center is inside ROI
@@ -34,15 +24,13 @@ ROI_MODE_CHOICES = [ROI_MODE_FILTER, ROI_MODE_CROP]
 
 # Defaults
 DEFAULT_NAME = "YOLO Lite"
-DEFAULT_MODEL_PATH = "/config/www/models/yolov8n_int8.tflite"
-DEFAULT_POLL_INTERVAL = 15  # seconds (0 = manual / service-only)
+DEFAULT_SIDECAR_URL = "http://127.0.0.1:8765"
+DEFAULT_POLL_INTERVAL = 15  # seconds (0 = manual / button / service-only)
 DEFAULT_SNAPSHOT_INTERVAL = 0  # 0 = deduce from source HA camera if available
-DEFAULT_NUM_THREADS = 2
 DEFAULT_CONFIDENCE = 0.40
 DEFAULT_IOU_THRESHOLD = 0.45
 DEFAULT_ROI = ""  # empty = full frame (0,0,1,1)
 DEFAULT_ROI_MODE = ROI_MODE_FILTER
-DEFAULT_SUBPROCESS_MODE = True  # 0 MB idle RAM, <25-50 MB peak RSS during inference
 DEFAULT_ANNOTATE_IMAGE = True
 
 # Standard COCO-80 class names (subset + full lookup)

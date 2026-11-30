@@ -1,18 +1,14 @@
-"""Async Coordinator for ha-yolo-lite object detection."""
+"""Async Coordinator for ha-yolo-lite object detection (remote Docker sidecar)."""
 from __future__ import annotations
 
 import asyncio
 import json
 import logging
-import os
-import struct
-import sys
 import time
-from pathlib import Path
 from typing import Any, Callable, Optional
+from urllib.parse import urlencode
 
 from .const import (
-    BACKEND_AUTO,
     CLASS_NAME_TO_ID,
     CONF_ANNOTATE_IMAGE,
     CONF_CAMERA_ENTITY,
@@ -20,35 +16,25 @@ from .const import (
     CONF_CONFIDENCE,
     CONF_ENABLED,
     CONF_IOU_THRESHOLD,
-    CONF_MODEL_PATH,
     CONF_NAME,
-    CONF_NUM_THREADS,
     CONF_POLL_INTERVAL,
     CONF_ROI,
     CONF_ROI_MODE,
-    CONF_RUNTIME_BACKEND,
+    CONF_SIDECAR_URL,
     CONF_SNAPSHOT_INTERVAL,
     CONF_SNAPSHOT_URL,
-    CONF_SUBPROCESS_MODE,
     DEFAULT_ANNOTATE_IMAGE,
     DEFAULT_CONFIDENCE,
     DEFAULT_IOU_THRESHOLD,
-    DEFAULT_MODEL_PATH,
     DEFAULT_NAME,
-    DEFAULT_NUM_THREADS,
     DEFAULT_POLL_INTERVAL,
     DEFAULT_ROI,
     DEFAULT_ROI_MODE,
+    DEFAULT_SIDECAR_URL,
     DEFAULT_SNAPSHOT_INTERVAL,
-    DEFAULT_SUBPROCESS_MODE,
     DEFAULT_TARGET_CLASSES,
 )
-from .detector import (
-    Detection,
-    DetectionResult,
-    YoloLiteDetector,
-    annotate_jpeg,
-)
+from .detector import Detection, DetectionResult, annotate_jpeg
 from .roi import parse_roi
 
 _LOGGER = logging.getLogger(__name__)
@@ -70,42 +56,43 @@ def resolve_class_ids(classes_cfg: Any) -> set[int]:
 
 class AsyncYoloCoordinator:
     """
-    Polls a Home Assistant Camera entity or Snapshot URL on `poll_interval`,
-    runs ultra-lightweight CPU YOLOv8/v11 inference (via isolated subprocess or
-    resident TFLite/ONNX engine), and pushes results to HA entities.
+    Coordinates snapshot acquisition (from a Home Assistant Camera entity or direct
+    HTTP snapshot URL), remote YOLO inference via the Debian-slim Docker sidecar,
+    and entity state updates.
     """
 
     def __init__(self, hass: Any, config: dict[str, Any]) -> None:
         self.hass = hass
         self.config = dict(config)
         self.name: str = str(config.get(CONF_NAME, DEFAULT_NAME)).strip() or DEFAULT_NAME
-        self.camera_entity: str = str(config.get(CONF_CAMERA_ENTITY, "")).strip()
-        self.snapshot_url: str = str(config.get(CONF_SNAPSHOT_URL, "")).strip()
+        self.camera_entity: str = str(config.get(CONF_CAMERA_ENTITY, "") or "").strip()
+        self.snapshot_url: str = str(config.get(CONF_SNAPSHOT_URL, "") or "").strip()
         self.snapshot_interval: int = max(
             0, int(config.get(CONF_SNAPSHOT_INTERVAL, DEFAULT_SNAPSHOT_INTERVAL))
         )
         self.poll_interval: int = max(
             0, int(config.get(CONF_POLL_INTERVAL, DEFAULT_POLL_INTERVAL))
         )
-        self.model_path: str = str(config.get(CONF_MODEL_PATH, DEFAULT_MODEL_PATH)).strip()
-        self.backend: str = str(config.get(CONF_RUNTIME_BACKEND, BACKEND_AUTO)).strip()
-        self.num_threads: int = max(1, int(config.get(CONF_NUM_THREADS, DEFAULT_NUM_THREADS)))
+        self.sidecar_url: str = (
+            str(config.get(CONF_SIDECAR_URL, DEFAULT_SIDECAR_URL) or DEFAULT_SIDECAR_URL)
+            .strip()
+            .rstrip("/")
+        )
         self.target_class_ids: set[int] = resolve_class_ids(config.get(CONF_CLASSES))
         self.confidence: float = float(config.get(CONF_CONFIDENCE, DEFAULT_CONFIDENCE))
-        self.iou_threshold: float = float(config.get(CONF_IOU_THRESHOLD, DEFAULT_IOU_THRESHOLD))
-        self.roi_spec: str = str(config.get(CONF_ROI, DEFAULT_ROI)).strip()
-        self.roi_mode: str = str(config.get(CONF_ROI_MODE, DEFAULT_ROI_MODE)).strip()
-        self.subprocess_mode: bool = bool(
-            config.get(CONF_SUBPROCESS_MODE, DEFAULT_SUBPROCESS_MODE)
+        self.iou_threshold: float = float(
+            config.get(CONF_IOU_THRESHOLD, DEFAULT_IOU_THRESHOLD)
         )
+        self.roi_spec: str = str(config.get(CONF_ROI, DEFAULT_ROI) or "").strip()
+        self.roi_mode: str = str(
+            config.get(CONF_ROI_MODE, DEFAULT_ROI_MODE) or DEFAULT_ROI_MODE
+        ).strip()
         self.annotate_image: bool = bool(
             config.get(CONF_ANNOTATE_IMAGE, DEFAULT_ANNOTATE_IMAGE)
         )
         self._enabled: bool = bool(config.get(CONF_ENABLED, True))
 
         # Runtime state
-        self._detector: Optional[YoloLiteDetector] = None
-        self._worker_proc: Optional[asyncio.subprocess.Process] = None
         self._scan_lock = asyncio.Lock()
         self._poll_task: Optional[asyncio.Task] = None
         self._stopped: bool = False
@@ -144,7 +131,7 @@ class AsyncYoloCoordinator:
     def deduce_effective_poll_interval(self) -> int:
         """
         Determine effective polling interval:
-          - If `poll_interval == 0`: manual / service-only mode.
+          - If `poll_interval == 0`: manual / button / service-only mode.
           - If `snapshot_interval > 0`: never poll faster than `snapshot_interval`.
           - If `snapshot_interval == 0` and a source HA camera entity is set:
             deduce its `snapshot_cache_ttl` or `scan_interval` attribute if present.
@@ -167,81 +154,21 @@ class AsyncYoloCoordinator:
                 pass
         return eff
 
-    async def _stop_worker_proc(self) -> None:
-        proc = self._worker_proc
-        self._worker_proc = None
-        if proc is None:
-            return
-        try:
-            if proc.returncode is None:
-                if proc.stdin is not None:
-                    try:
-                        proc.stdin.write(struct.pack("!I", 0))
-                        await proc.stdin.drain()
-                        proc.stdin.close()
-                    except Exception:
-                        pass
-                try:
-                    await asyncio.wait_for(proc.wait(), timeout=2.0)
-                except asyncio.TimeoutError:
-                    proc.terminate()
-                    try:
-                        await asyncio.wait_for(proc.wait(), timeout=2.0)
-                    except asyncio.TimeoutError:
-                        proc.kill()
-                        await proc.wait()
-        except Exception:
-            pass
-
-    async def _ensure_worker_proc(self) -> asyncio.subprocess.Process:
-        if self._worker_proc is not None and self._worker_proc.returncode is None:
-            return self._worker_proc
-
-        pkg_root = str(Path(__file__).resolve().parents[2])
-        env = dict(os.environ)
-        existing_pp = env.get("PYTHONPATH", "")
-        env["PYTHONPATH"] = f"{pkg_root}:{existing_pp}" if existing_pp else pkg_root
-        env["OMP_NUM_THREADS"] = str(self.num_threads)
-
-        self._worker_proc = await asyncio.create_subprocess_exec(
-            sys.executable,
-            "-m",
-            "custom_components.ha_yolo_lite.worker",
-            "--daemon",
-            "--model",
-            self.model_path,
-            "--backend",
-            self.backend,
-            "--threads",
-            str(self.num_threads),
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=env,
-        )
-        return self._worker_proc
-
     async def async_set_enabled(self, enabled: bool) -> None:
         if self._enabled == enabled:
             return
         self._enabled = enabled
-        if not enabled:
-            await self._stop_worker_proc()
-            if self._detector is not None:
-                self._detector.unload()
-                self._detector = None
         self._notify_listeners()
 
     async def async_start(self) -> None:
         self._stopped = False
         _LOGGER.debug(
-            "ha-yolo-lite [%s] starting (camera=%s, url=%s, poll=%ss, model=%s, subprocess=%s)",
+            "ha-yolo-lite [%s] starting (camera=%s, url=%s, poll=%ss, sidecar=%s)",
             self.name,
             self.camera_entity or "-",
             self.snapshot_url or "-",
             self.poll_interval,
-            self.model_path,
-            self.subprocess_mode,
+            self.sidecar_url,
         )
         if self.poll_interval > 0:
             self._poll_task = asyncio.create_task(self._poll_loop())
@@ -256,10 +183,6 @@ class AsyncYoloCoordinator:
             except asyncio.CancelledError:
                 pass
             self._poll_task = None
-        await self._stop_worker_proc()
-        if self._detector is not None:
-            self._detector.unload()
-            self._detector = None
         self._notify_listeners()
 
     async def _poll_loop(self) -> None:
@@ -324,53 +247,57 @@ class AsyncYoloCoordinator:
 
         raise RuntimeError("Neither camera_entity nor snapshot_url is configured")
 
-    async def _run_inference_subprocess(self, jpeg_bytes: bytes) -> DetectionResult:
-        """
-        Send a frame to the single persistent, pre-allocated worker process over
-        stdin/stdout length-prefixed framing (no respawn overhead, flat RSS).
-        """
-        proc = await self._ensure_worker_proc()
-        assert proc.stdin is not None and proc.stdout is not None
+    async def _run_inference_remote(self, jpeg_bytes: bytes) -> DetectionResult:
+        """Send raw JPEG bytes to the Debian-slim YOLO sidecar HTTP server."""
+        if not self.sidecar_url:
+            raise RuntimeError("Sidecar URL is not configured")
 
-        meta_bytes = json.dumps(
+        params = urlencode(
             {
-                "classes": sorted(self.target_class_ids),
-                "confidence": self.confidence,
-                "iou": self.iou_threshold,
+                "classes": ",".join(str(c) for c in sorted(self.target_class_ids)),
+                "confidence": f"{self.confidence:.4f}",
+                "iou": f"{self.iou_threshold:.4f}",
                 "roi": self.roi_spec,
                 "roi_mode": self.roi_mode,
             }
-        ).encode("utf-8")
+        )
+        url = f"{self.sidecar_url}/detect?{params}"
 
-        try:
-            proc.stdin.write(struct.pack("!I", len(meta_bytes)))
-            proc.stdin.write(meta_bytes)
-            proc.stdin.write(struct.pack("!I", len(jpeg_bytes)))
-            proc.stdin.write(jpeg_bytes)
-            await asyncio.wait_for(proc.stdin.drain(), timeout=10.0)
+        if self.hass is not None:
+            from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
-            hdr = await asyncio.wait_for(proc.stdout.readexactly(4), timeout=30.0)
-            (resp_len,) = struct.unpack("!I", hdr)
-            resp_raw = await asyncio.wait_for(
-                proc.stdout.readexactly(resp_len), timeout=30.0
-            )
-        except Exception as exc:
-            stderr_msg = ""
-            if proc.stderr is not None:
-                try:
-                    stderr_msg = (
-                        await asyncio.wait_for(proc.stderr.read(2048), timeout=0.5)
-                    ).decode("utf-8", errors="replace").strip()
-                except Exception:
-                    pass
-            await self._stop_worker_proc()
-            raise RuntimeError(
-                f"Persistent YOLO worker error: {stderr_msg or exc}"
-            ) from exc
+            session = async_get_clientsession(self.hass)
+            async with session.post(
+                url,
+                data=jpeg_bytes,
+                headers={"Content-Type": "image/jpeg"},
+                timeout=30,
+            ) as resp:
+                raw_text = await resp.text()
+                if resp.status != 200:
+                    raise RuntimeError(
+                        f"YOLO sidecar HTTP {resp.status}: {raw_text[:200]}"
+                    )
+                data = json.loads(raw_text)
+        else:
+            import urllib.request
 
-        data = json.loads(resp_raw.decode("utf-8"))
+            loop = asyncio.get_running_loop()
+
+            def _post() -> dict[str, Any]:
+                req = urllib.request.Request(
+                    url,
+                    data=jpeg_bytes,
+                    headers={"Content-Type": "image/jpeg"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    return json.loads(r.read().decode("utf-8"))
+
+            data = await loop.run_in_executor(None, _post)
+
         if "error" in data:
-            raise RuntimeError(data["error"])
+            raise RuntimeError(f"YOLO sidecar error: {data['error']}")
 
         dets = [
             Detection(
@@ -392,27 +319,8 @@ class AsyncYoloCoordinator:
             orig_height=int(data.get("orig_height", 0)),
         )
 
-    async def _run_inference_in_process(self, jpeg_bytes: bytes) -> DetectionResult:
-        if self._detector is None:
-            self._detector = YoloLiteDetector(
-                model_path=self.model_path,
-                backend=self.backend,
-                num_threads=self.num_threads,
-            )
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            None,
-            self._detector.detect_bytes,
-            jpeg_bytes,
-            self.target_class_ids,
-            self.confidence,
-            self.iou_threshold,
-            self.roi_spec,
-            self.roi_mode,
-        )
-
     async def async_scan_once(self) -> Optional[DetectionResult]:
-        """Fetch one snapshot and run YOLO detection."""
+        """Fetch one snapshot and run YOLO detection via the remote sidecar."""
         if not self._enabled or self._stopped:
             _LOGGER.debug(
                 "ha-yolo-lite [%s] scan skipped (enabled=%s, stopped=%s)",
@@ -435,23 +343,20 @@ class AsyncYoloCoordinator:
                     raise RuntimeError("Empty snapshot received")
                 self.last_raw_jpeg = jpeg_bytes
                 _LOGGER.debug(
-                    "ha-yolo-lite [%s] fetched %d bytes; running inference (subprocess=%s)",
+                    "ha-yolo-lite [%s] fetched %d bytes; calling sidecar %s",
                     self.name,
                     len(jpeg_bytes),
-                    self.subprocess_mode,
+                    self.sidecar_url,
                 )
 
-                if self.subprocess_mode:
-                    result = await self._run_inference_subprocess(jpeg_bytes)
-                else:
-                    result = await self._run_inference_in_process(jpeg_bytes)
+                result = await self._run_inference_remote(jpeg_bytes)
 
                 self.last_result = result
                 self.last_scan_epoch = time.time()
                 self.last_error = ""
                 self._consecutive_errors = 0
                 _LOGGER.debug(
-                    "ha-yolo-lite [%s] scan OK: %d detections in %.1f ms (RSS=%.1f MB)",
+                    "ha-yolo-lite [%s] scan OK: %d detections in %.1f ms (sidecar RSS=%.1f MB)",
                     self.name,
                     len(result.detections),
                     result.inference_ms,

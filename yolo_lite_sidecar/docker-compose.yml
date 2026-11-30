@@ -1,0 +1,16 @@
+services:
+  ha-yolo-sidecar:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: ha-yolo-sidecar
+    restart: unless-stopped
+    ports:
+      - "8765:8765"
+    volumes:
+      - ./models:/models:ro
+    environment:
+      MODEL_DIR: /models/yolov8n_ncnn_model
+      INPUT_SIZE: "640"
+      NUM_THREADS: "2"
+    mem_limit: 160m

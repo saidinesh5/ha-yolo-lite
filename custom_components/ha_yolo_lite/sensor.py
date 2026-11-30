@@ -62,7 +62,7 @@ class YoloCountSensor(SensorEntity):
             identifiers={(DOMAIN, entry_id)},
             name=coordinator.name,
             manufacturer="YOLO Lite (CPU)",
-            model=f"YOLOv8/v11 ({coordinator.backend})",
+            model="YOLOv8/v11 (Sidecar)",
         )
         self._unsub: Callable[[], None] | None = None
 
@@ -94,8 +94,7 @@ class YoloCountSensor(SensorEntity):
             "effective_poll_interval": self._coordinator.deduce_effective_poll_interval(),
             "roi": self._coordinator.roi_spec or "full_frame",
             "roi_mode": self._coordinator.roi_mode,
-            "subprocess_mode": self._coordinator.subprocess_mode,
-            "model_path": self._coordinator.model_path,
+            "sidecar_url": self._coordinator.sidecar_url,
             "last_error": self._coordinator.last_error,
         }
         if res is not None:
@@ -130,7 +129,7 @@ class YoloDiagnosticSensor(SensorEntity):
             identifiers={(DOMAIN, entry_id)},
             name=coordinator.name,
             manufacturer="YOLO Lite (CPU)",
-            model=f"YOLOv8/v11 ({coordinator.backend})",
+            model="YOLOv8/v11 (Sidecar)",
         )
         self._unsub: Callable[[], None] | None = None
 

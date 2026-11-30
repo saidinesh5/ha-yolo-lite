@@ -40,7 +40,7 @@ class YoloScanNowButton(ButtonEntity):
             identifiers={(DOMAIN, entry_id)},
             name=coordinator.name,
             manufacturer="YOLO Lite (CPU)",
-            model=f"YOLOv8/v11 ({coordinator.backend})",
+            model="YOLOv8/v11 (Sidecar)",
         )
 
     async def async_press(self) -> None:

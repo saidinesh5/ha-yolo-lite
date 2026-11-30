@@ -1,40 +1,56 @@
-# `ha-yolo-lite` — Ultra-Lightweight CPU YOLOv8/v11 Home Assistant Integration
+# ha-yolo-lite — Ultra-Lightweight CPU YOLOv8/v11 for Home Assistant
 
-A minimal-memory Home Assistant custom integration for running **YOLOv8 / YOLOv11** object detection on **CPU** using **LiteRT / TFLite** (`.tflite`) or **ONNX Runtime** (`.onnx`), engineered to stay **under 25–50 MB RAM** (and **0 MB idle RAM** in isolated subprocess mode).
+A minimal-footprint Home Assistant integration + **100% statically linked Modern C++20 (`FROM scratch`)** Docker / HAOS Add-on sidecar powered by **NCNN** (`libncnn.a`) — tiny ~5 MB container image, ~20–35 MB RSS, and **zero** ML packages inside Home Assistant Core.
 
-## Why It Stays Under 25–50 MB RAM
+## Architecture
 
-- **No PyTorch, no Ultralytics, no OpenCV**: Uses only the lightweight C++ LiteRT/TFLite or ONNX Runtime binary engine + `PIL` (`Image.draft()` DCT-scaled JPEG decoding) + vectorized NumPy NMS.
-- **Persistent Pre-Allocated Worker (`subprocess_mode: true`, default)**: Runs one long-lived isolated worker process (`worker.py --daemon`) that loads the model and pre-allocates its input/scratch NumPy buffers **once**, then reuses those buffers in-place for every frame over binary length-prefixed `stdin`/`stdout` framing — avoiding per-poll spawn/reload overhead, keeping RSS flat (**~20–35 MB**), and preventing heap fragmentation in Home Assistant's main process.
-- **In-Process Mode (`subprocess_mode: false`)**: Runs the same pre-allocated `YoloLiteDetector` directly in Home Assistant's executor thread.
-
-## Features
-
-- **Flexible Snapshot Source**: Select any existing Home Assistant `camera.*` entity (e.g., from `ha-dh-proxy`) **or** provide a direct HTTP Snapshot URL. Automatically deduces the source camera's `snapshot_cache_ttl` / `scan_interval` when `snapshot_interval` is `0`.
-- **Configurable Polling & On-Demand Service**: Set `poll_interval` (seconds, or `0` for manual/automation-only via `ha_yolo_lite.scan_now`).
-- **Classes of Interest**: Defaults to **People & Vehicles** (`person`, `bicycle`, `car`, `motorcycle`, `bus`, `truck` — COCO IDs `0, 1, 2, 3, 5, 7`), customizable via the Setup/Options Wizard.
-- **Interactive GUI Area of Interest (ROI) Editor**: Registers a native **YOLO ROI** panel in your Home Assistant sidebar (`/ha-yolo-lite-roi`) where you can drag a rectangle (or click polygon corners) directly on the live camera feed and click **Save ROI to Home Assistant** — updating the detector immediately with zero YAML editing. Supports both `filter` mode (bottom-center/center inside zone) and `crop` mode (crops the snapshot before inference).
+- **Home Assistant Integration (`custom_components/ha_yolo_lite`)**: Pure-Python + PIL (`requirements: []`). Fetches snapshots from any HA camera entity or snapshot URL, POSTs them to the sidecar, updates entities, and serves a zero-copy passthrough JPEG when no objects are detected (or an annotated JPEG with bounding boxes when objects are detected).
+- **YOLO Lite Inference Sidecar (`yolo_lite_sidecar/`)**: 100% statically linked Modern C++20 binary (`ncnn` + `stb_image` + `cpp-httplib` + `nlohmann/json`) running on `FROM scratch` (no OS, no shell, no Python, no `.so` files). Works as both a **Home Assistant OS Add-on** and a standalone Docker container.
+- **Interactive GUI Area of Interest (ROI) Editor**: Built-in **YOLO ROI** sidebar panel (`/ha-yolo-lite-roi`) to draw rectangle or polygon detection zones directly on the live camera feed (`filter` or `crop` mode).
 - **Home Assistant Entities**:
   - **Binary Sensors**: `Person Detected`, `Vehicle Detected`, `Target Detected`
-  - **Sensors**: `Target Count` (with full `detections` JSON & `counts_by_class` attributes), `Inference Time (ms)`, `Worker Memory (RSS MB)`
-  - **Camera**: `Annotated` preview camera showing the ROI and detected bounding boxes
-  - **Switch**: `Detection Enabled` switch to pause/resume polling cleanly
-  - **Button**: `Scan Now` button to manually fetch a snapshot and run detection on demand (also available via `ha_yolo_lite.scan_now` service)
+  - **Sensors**: `Target Count` (with `detections` & `counts_by_class`), `Inference Time (ms)`, `Worker Memory (RSS MB)`
+  - **Camera**: `Annotated` preview camera (zero-copy passthrough when no objects detected)
+  - **Switch**: `Detection Enabled`
+  - **Button**: `Scan Now` (manual trigger, also available via `ha_yolo_lite.scan_now` service)
 
-## Exporting a Tiny INT8 YOLOv8n / YOLO11n Model (~3 MB)
+## 1. Export a Tiny NCNN Model
 
-On any workstation with `ultralytics`:
-
+On any machine with `ultralytics`:
 ```bash
-yolo export model=yolov8n.pt format=tflite int8=True imgsz=320
-# or 640x640:
-yolo export model=yolov8n.pt format=tflite int8=True imgsz=640
+yolo export model=yolov8n.pt format=ncnn imgsz=640 half=True
+```
+This creates `yolov8n_ncnn_model/` (`model.ncnn.param` + `model.ncnn.bin`).
+
+## 2. Install the Inference Sidecar
+
+### Option A: Home Assistant OS (HAOS) Add-on
+1. Copy `yolov8n_ncnn_model/` to `/config/www/models/yolov8n_ncnn_model/` in Home Assistant.
+2. In Home Assistant, go to **Settings → Add-ons → Add-on Store → ⋮ → Repositories** and add:
+   ```text
+   https://github.com/saidinesh5/ha-yolo-lite
+   ```
+3. Install **YOLO Lite Inference Sidecar (Static C++20)**, verify `model_dir` (`/homeassistant/www/models/yolov8n_ncnn_model`), and click **Start**.
+4. *(Optional)* Pushing to GitHub triggers `.github/workflows/build-sidecar.yml`, which builds & publishes multi-arch (`amd64` + `aarch64`) `FROM scratch` images to GHCR (`ghcr.io/saidinesh5/ha-yolo-lite-sidecar-{arch}`). Uncomment `image:` in `yolo_lite_sidecar/config.yaml` once published for instant HAOS pulls.
+
+### Option B: Standalone Docker / Docker Compose
+```bash
+mkdir -p yolo_lite_sidecar/models
+cp -R /path/to/yolov8n_ncnn_model yolo_lite_sidecar/models/
+cd yolo_lite_sidecar
+docker compose up -d --build
+curl http://127.0.0.1:8765/health
 ```
 
-You can **upload the resulting `.tflite` or `.onnx` file directly in the Home Assistant Setup/Options Wizard** (it is saved automatically to `/config/www/models/`), or manually copy it to `/config/www/models/yolov8n_int8.tflite`.
+## 3. Install the Home Assistant Integration
 
-## Installation
-
-1. Copy `custom_components/ha_yolo_lite` into your Home Assistant `config/custom_components/ha_yolo_lite` directory (or add via HACS).
+1. Add `https://github.com/saidinesh5/ha-yolo-lite` as a Custom Repository (Integration) in **HACS** (or copy `custom_components/ha_yolo_lite` into `/config/custom_components/ha_yolo_lite`).
 2. Restart Home Assistant.
-3. Go to **Settings → Devices & Services → Add Integration → YOLO Lite Object Detection (`ha-yolo-lite`)**.
+3. Go to **Settings → Devices & Services → Add Integration → YOLO Lite Object Detection**.
+4. Set **YOLO Lite Sidecar URL** to `http://127.0.0.1:8765` (or your Docker host IP / HAOS add-on hostname).
+
+## Running Tests Against the Static C++20 Docker Container
+
+```bash
+python3 -m unittest discover -v -s tests
+```

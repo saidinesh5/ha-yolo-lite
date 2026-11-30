@@ -1,0 +1,26 @@
+name: "YOLO Lite Inference Sidecar (Static C++20)"
+description: "100% statically linked Modern C++20 + NCNN YOLOv8/v11 HTTP inference sidecar (FROM scratch, ~5 MB image, ~20-35 MB RAM) for ha-yolo-lite."
+version: "2.0.0"
+slug: "yolo_lite_sidecar"
+url: "https://github.com/saidinesh5/ha-yolo-lite"
+init: false
+arch:
+  - amd64
+  - aarch64
+# Uncomment once GitHub Actions has published the pre-built image to GHCR for instant pull without local build:
+image: "ghcr.io/saidinesh5/ha-yolo-lite-sidecar-{arch}"
+ports:
+  8765/tcp: 8765
+ports_description:
+  8765/tcp: "YOLO Lite HTTP inference API"
+map:
+  - homeassistant_config:ro
+  - share:ro
+options:
+  model_dir: "/homeassistant/www/models/yolov8n_ncnn_model"
+  input_size: 640
+  num_threads: 2
+schema:
+  model_dir: str
+  input_size: "int(160,1280)"
+  num_threads: "int(1,8)"
