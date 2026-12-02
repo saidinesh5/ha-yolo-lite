@@ -112,11 +112,7 @@ class TestDockerSidecarEndToEnd(unittest.TestCase):
         if not shutil.which("docker"):
             raise unittest.SkipTest("docker CLI not found (set YOLO_SIDECAR_URL to test a running container)")
 
-        model_dir = OD_DIR / "yolov8n_ncnn_model"
-        if not model_dir.is_dir():
-            raise unittest.SkipTest(f"NCNN model directory not found at {model_dir}")
-
-        # Build the 100% static C++20 FROM scratch sidecar image
+        # Build the 100% static C++20 FROM scratch sidecar image (with bundled NCNN model)
         build = subprocess.run(
             ["docker", "build", "-t", "ha-yolo-lite-sidecar:test", str(SIDECAR_DIR)],
             capture_output=True,
@@ -125,7 +121,7 @@ class TestDockerSidecarEndToEnd(unittest.TestCase):
         if build.returncode != 0:
             raise RuntimeError(f"docker build failed:\n{build.stdout}\n{build.stderr}")
 
-        # Run container on an ephemeral localhost port with the NCNN model directory mounted
+        # Run container with NO volume mounts to verify the bundled /models/yolov8n_ncnn_model works out of the box
         run = subprocess.run(
             [
                 "docker",
@@ -134,14 +130,6 @@ class TestDockerSidecarEndToEnd(unittest.TestCase):
                 "--rm",
                 "-p",
                 "127.0.0.1::8765",
-                "-v",
-                f"{model_dir}:/models/yolov8n_ncnn_model:ro",
-                "-e",
-                "MODEL_DIR=/models/yolov8n_ncnn_model",
-                "-e",
-                "INPUT_SIZE=640",
-                "-e",
-                "NUM_THREADS=2",
                 "ha-yolo-lite-sidecar:test",
             ],
             capture_output=True,
@@ -277,6 +265,60 @@ class TestDockerSidecarEndToEnd(unittest.TestCase):
             )
             res = asyncio.run(coord._run_inference_remote(raw_jpeg))
             self.assertEqual(len(res.detections), 0)
+
+    def test_sidecar_custom_model_upload_and_reset(self) -> None:
+        model_dir = SIDECAR_DIR / "models" / "yolov8n_ncnn_model"
+        param_bytes = (model_dir / "model.ncnn.param").read_bytes()
+        bin_bytes = (model_dir / "model.ncnn.bin").read_bytes()
+
+        boundary = "----HaYoloLiteTestBoundary"
+        body = (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="param"; filename="model.ncnn.param"\r\n'
+            f"Content-Type: application/octet-stream\r\n\r\n"
+        ).encode("utf-8") + param_bytes + (
+            f"\r\n--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="bin"; filename="model.ncnn.bin"\r\n'
+            f"Content-Type: application/octet-stream\r\n\r\n"
+        ).encode("utf-8") + bin_bytes + (
+            f"\r\n--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="input_size"\r\n\r\n'
+            f"640\r\n--{boundary}--\r\n"
+        ).encode("utf-8")
+
+        req = urllib.request.Request(
+            f"{self.sidecar_url}/model",
+            data=body,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=30) as r:
+            uploaded = json.loads(r.read().decode("utf-8"))
+        self.assertEqual(uploaded["status"], "ok")
+        self.assertIn("custom_model", uploaded["model"])
+
+        # Verify detection still works after hot-swap
+        snap_path = OD_DIR / "snapshot.jpg"
+        if snap_path.exists():
+            coord = AsyncYoloCoordinator(
+                hass=None,
+                config={
+                    "name": "Custom Model Test",
+                    "sidecar_url": self.sidecar_url,
+                    "classes": ["person", "car"],
+                    "confidence": 0.30,
+                    "poll_interval": 0,
+                },
+            )
+            res = asyncio.run(coord._run_inference_remote(snap_path.read_bytes()))
+            self.assertTrue(res.vehicle_detected)
+
+        # Reset back to bundled default model
+        del_req = urllib.request.Request(f"{self.sidecar_url}/model", method="DELETE")
+        with urllib.request.urlopen(del_req, timeout=15) as r:
+            reset = json.loads(r.read().decode("utf-8"))
+        self.assertEqual(reset["status"], "ok")
+        self.assertIn("/models/yolov8n_ncnn_model", reset["model"])
 
 
 if __name__ == "__main__":

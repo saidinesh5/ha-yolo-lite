@@ -42,9 +42,11 @@ RUN g++ -std=c++20 -O3 -DNDEBUG -static -s \
     /usr/local/lib/libncnn.a \
     -lpthread \
     -o /yolo-sidecar \
+    && mkdir -p /rootfs/tmp /rootfs/data \
+    && chmod 1777 /rootfs/tmp \
     && file /yolo-sidecar || true
 
-# Final runtime image: FROM scratch (single static binary, ~5 MB total!)
+# Final runtime image: FROM scratch (single static binary + bundled model)
 FROM scratch
 
 ENV HOST=0.0.0.0 \
@@ -53,7 +55,9 @@ ENV HOST=0.0.0.0 \
     INPUT_SIZE=640 \
     NUM_THREADS=2
 
+COPY --from=builder /rootfs /
 COPY --from=builder /yolo-sidecar /yolo-sidecar
+COPY models /models
 
 EXPOSE 8765
 

@@ -94,6 +94,16 @@ class HaYoloLiteRoiPanel extends HTMLElement {
           <button id="btnSave" class="primary">Save ROI to Home Assistant</button>
         </div>
         <div id="status" class="status">Drag on the camera image to draw a rectangle, or switch to Polygon mode and click corners.</div>
+        <hr style="border:none;border-top:1px solid var(--divider-color,#333);margin:16px 0;" />
+        <div class="toolbar">
+          <strong style="font-size:14px;">Custom NCNN Model:</strong>
+          <label style="font-size:13px;">.param <input id="fileParam" type="file" accept=".param" /></label>
+          <label style="font-size:13px;">.bin <input id="fileBin" type="file" accept=".bin" /></label>
+          <label style="font-size:13px;">Input Size <input id="modelImgsz" type="number" value="640" min="160" max="1280" step="32" style="width:72px;padding:6px;border-radius:6px;border:1px solid var(--divider-color,#444);background:var(--secondary-background-color,#2a2a2a);color:var(--primary-text-color,#fff);" /></label>
+          <button id="btnUploadModel" class="primary">Upload &amp; Hot-Swap Model</button>
+          <button id="btnResetModel">Reset Default</button>
+        </div>
+        <div id="modelStatus" class="status">Upload any YOLOv8/v11 NCNN model (.param + .bin) to hot-swap the sidecar immediately.</div>
       </div>
     `;
 
@@ -138,6 +148,8 @@ class HaYoloLiteRoiPanel extends HTMLElement {
       }
     });
     $("btnSave").addEventListener("click", () => this._saveRoi());
+    $("btnUploadModel").addEventListener("click", () => this._uploadModel());
+    $("btnResetModel").addEventListener("click", () => this._resetModel());
 
     this._canvas.addEventListener("pointerdown", (e) => this._onPointerDown(e));
     this._canvas.addEventListener("pointermove", (e) => this._onPointerMove(e));
@@ -331,6 +343,61 @@ class HaYoloLiteRoiPanel extends HTMLElement {
       this._setStatus("Failed to save ROI: " + (err.message || JSON.stringify(err)));
     }
   }
+
+  _setModelStatus(msg) {
+    this.shadowRoot.getElementById("modelStatus").textContent = msg;
+  }
+
+  async _uploadModel() {
+    if (!this._selectedId) return;
+    const paramFile = this.shadowRoot.getElementById("fileParam").files[0];
+    const binFile = this.shadowRoot.getElementById("fileBin").files[0];
+    const imgsz = this.shadowRoot.getElementById("modelImgsz").value || "640";
+    if (!paramFile || !binFile) {
+      this._setModelStatus("Please select both a .param file and a .bin file.");
+      return;
+    }
+    const fd = new FormData();
+    fd.append("param", paramFile, paramFile.name);
+    fd.append("bin", binFile, binFile.name);
+    fd.append("input_size", imgsz);
+    this._setModelStatus("Uploading & hot-swapping model on sidecar...");
+    try {
+      const resp = await this._hass.fetchWithAuth(
+        `/api/ha_yolo_lite/model/${this._selectedId}`,
+        { method: "POST", body: fd }
+      );
+      const txt = await resp.text();
+      if (!resp.ok) {
+        this._setModelStatus(`Upload failed (HTTP ${resp.status}): ${txt}`);
+        return;
+      }
+      const data = JSON.parse(txt);
+      this._setModelStatus(`Active model updated: ${data.model} (imgsz=${data.input_size}, RSS=${data.rss_mb} MB)`);
+    } catch (err) {
+      this._setModelStatus("Upload error: " + (err.message || err));
+    }
+  }
+
+  async _resetModel() {
+    if (!this._selectedId) return;
+    this._setModelStatus("Resetting sidecar to bundled default model...");
+    try {
+      const resp = await this._hass.fetchWithAuth(
+        `/api/ha_yolo_lite/model/${this._selectedId}`,
+        { method: "DELETE" }
+      );
+      const txt = await resp.text();
+      if (!resp.ok) {
+        this._setModelStatus(`Reset failed (HTTP ${resp.status}): ${txt}`);
+        return;
+      }
+      const data = JSON.parse(txt);
+      this._setModelStatus(`Restored default model: ${data.model} (RSS=${data.rss_mb} MB)`);
+    } catch (err) {
+      this._setModelStatus("Reset error: " + (err.message || err));
+    }
+  }
 }
 
 if (!customElements.get("ha-yolo-lite-roi-panel")) {
@@ -449,12 +516,70 @@ class HaYoloSaveRoiView(HomeAssistantView):
         return self.json({"status": "saved", "roi": roi_str, "roi_mode": roi_mode})
 
 
+class HaYoloModelUploadView(HomeAssistantView):
+    """Proxies custom NCNN model (.param + .bin) upload & reset to the YOLO sidecar."""
+
+    url = "/api/ha_yolo_lite/model/{entry_id}"
+    name = "api:ha_yolo_lite:model_upload"
+    requires_auth = True
+
+    def __init__(self, hass: HomeAssistant) -> None:
+        self.hass = hass
+
+    async def post(self, request: web.Request, entry_id: str) -> web.Response:
+        coord = self.hass.data.get(DOMAIN, {}).get(entry_id)
+        if not isinstance(coord, AsyncYoloCoordinator):
+            return web.Response(status=404, text="Entry not found")
+
+        from aiohttp import FormData
+        from homeassistant.helpers.aiohttp_client import async_get_clientsession
+
+        reader = await request.multipart()
+        form = FormData()
+        has_param = False
+        has_bin = False
+        while True:
+            part = await reader.next()
+            if part is None:
+                break
+            data = await part.read(decode=False)
+            if part.name == "param":
+                form.add_field("param", data, filename=part.filename or "model.ncnn.param")
+                has_param = True
+            elif part.name == "bin":
+                form.add_field("bin", data, filename=part.filename or "model.ncnn.bin")
+                has_bin = True
+            elif part.name == "input_size":
+                form.add_field("input_size", data.decode("utf-8", errors="ignore").strip())
+
+        if not has_param or not has_bin:
+            return web.Response(status=400, text="Both 'param' and 'bin' files are required")
+
+        session = async_get_clientsession(self.hass)
+        async with session.post(f"{coord.sidecar_url}/model", data=form, timeout=60) as resp:
+            txt = await resp.text()
+            return web.Response(status=resp.status, text=txt, content_type="application/json")
+
+    async def delete(self, request: web.Request, entry_id: str) -> web.Response:
+        coord = self.hass.data.get(DOMAIN, {}).get(entry_id)
+        if not isinstance(coord, AsyncYoloCoordinator):
+            return web.Response(status=404, text="Entry not found")
+
+        from homeassistant.helpers.aiohttp_client import async_get_clientsession
+
+        session = async_get_clientsession(self.hass)
+        async with session.delete(f"{coord.sidecar_url}/model", timeout=30) as resp:
+            txt = await resp.text()
+            return web.Response(status=resp.status, text=txt, content_type="application/json")
+
+
 async def async_register_roi_panel(hass: HomeAssistant) -> None:
     """Register the HTTP views and native Home Assistant sidebar panel (once)."""
     hass.http.register_view(HaYoloPanelJsView())
     hass.http.register_view(HaYoloEntriesView(hass))
     hass.http.register_view(HaYoloSnapshotView(hass))
     hass.http.register_view(HaYoloSaveRoiView(hass))
+    hass.http.register_view(HaYoloModelUploadView(hass))
 
     try:
         from homeassistant.components import panel_custom

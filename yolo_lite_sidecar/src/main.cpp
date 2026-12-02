@@ -243,41 +243,55 @@ class NcnnYoloDetector {
   public:
     bool load(const fs::path& param_path, const fs::path& bin_path, int input_size,
               int num_threads) {
-        input_size_ = input_size;
-        model_label_ = param_path.string();
+        auto next_net = std::make_unique<ncnn::Net>();
+        next_net->opt.use_vulkan_compute = false;
+        next_net->opt.lightmode = true;
+        next_net->opt.num_threads = std::max(1, num_threads);
+        next_net->opt.use_fp16_packed = true;
+        next_net->opt.use_fp16_storage = true;
+        next_net->opt.use_fp16_arithmetic = false;
 
-        net_.opt.use_vulkan_compute = false;
-        net_.opt.lightmode = true;
-        net_.opt.num_threads = std::max(1, num_threads);
-        net_.opt.use_fp16_packed = true;
-        net_.opt.use_fp16_storage = true;
-        net_.opt.use_fp16_arithmetic = false;
-
-        if (net_.load_param(param_path.c_str()) != 0) {
+        if (next_net->load_param(param_path.c_str()) != 0) {
             std::cerr << "[ERROR] Failed to load NCNN param: " << param_path << "\n";
             return false;
         }
-        if (net_.load_model(bin_path.c_str()) != 0) {
+        if (next_net->load_model(bin_path.c_str()) != 0) {
             std::cerr << "[ERROR] Failed to load NCNN bin: " << bin_path << "\n";
             return false;
         }
 
-        const auto inputs = net_.input_names();
-        const auto outputs = net_.output_names();
+        const auto inputs = next_net->input_names();
+        const auto outputs = next_net->output_names();
         if (inputs.empty() || outputs.empty()) {
             std::cerr << "[ERROR] NCNN model has no input or output blobs\n";
             return false;
         }
-        in_name_ = inputs.front();
-        out_name_ = outputs.front();
+
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            net_ = std::move(next_net);
+            in_name_ = inputs.front();
+            out_name_ = outputs.front();
+            input_size_ = input_size;
+            num_threads_ = std::max(1, num_threads);
+            model_label_ = param_path.string();
+        }
         std::cout << "[INFO] Loaded NCNN model: " << param_path
                   << " (in=" << in_name_ << ", out=" << out_name_
-                  << ", imgsz=" << input_size_ << ", threads=" << net_.opt.num_threads
+                  << ", imgsz=" << input_size << ", threads=" << num_threads_
                   << ", RSS=" << get_rss_mb() << " MB)\n";
         return true;
     }
 
-    const std::string& model_label() const noexcept { return model_label_; }
+    std::string model_label() {
+        std::lock_guard<std::mutex> lock(mu_);
+        return model_label_;
+    }
+
+    int input_size() {
+        std::lock_guard<std::mutex> lock(mu_);
+        return input_size_;
+    }
 
     json detect_jpeg(const std::string& jpeg_bytes, const std::set<int>& target_classes,
                      float conf_thresh, float iou_thresh, std::string_view roi_spec,
@@ -298,6 +312,7 @@ class NcnnYoloDetector {
         const bool do_crop = (roi_mode == "crop" && !roi.is_full_frame);
         std::array<float, 4> crop_rect{0.0f, 0.0f, 1.0f, 1.0f};
 
+        const int cur_input_size = input_size();
         ncnn::Mat in;
         if (do_crop) {
             crop_rect = roi.bounding_rect();
@@ -308,11 +323,11 @@ class NcnnYoloDetector {
             in = ncnn::Mat::from_pixels_roi_resize(
                 rgb.get(), ncnn::Mat::PIXEL_RGB, orig_w, orig_h, rx, ry,
                 std::min(rw, orig_w - rx), std::min(rh, orig_h - ry),
-                input_size_, input_size_);
+                cur_input_size, cur_input_size);
         } else {
             in = ncnn::Mat::from_pixels_resize(
                 rgb.get(), ncnn::Mat::PIXEL_RGB, orig_w, orig_h,
-                input_size_, input_size_);
+                cur_input_size, cur_input_size);
         }
 
         constexpr float kNormVals[3] = {1.0f / 255.0f, 1.0f / 255.0f, 1.0f / 255.0f};
@@ -321,7 +336,10 @@ class NcnnYoloDetector {
         ncnn::Mat out;
         {
             std::lock_guard<std::mutex> lock(mu_);
-            ncnn::Extractor ex = net_.create_extractor();
+            if (!net_) {
+                throw std::runtime_error("Model not loaded");
+            }
+            ncnn::Extractor ex = net_->create_extractor();
             ex.input(in_name_.c_str(), in);
             ex.extract(out_name_.c_str(), out);
         }
@@ -339,7 +357,7 @@ class NcnnYoloDetector {
 
         std::vector<Detection> raw_dets;
         raw_dets.reserve(64);
-        const float inv_sz = 1.0f / static_cast<float>(input_size_);
+        const float inv_sz = 1.0f / static_cast<float>(cur_input_size);
 
         for (int a = 0; a < num_anchors; ++a) {
             int best_cls = -1;
@@ -426,13 +444,24 @@ class NcnnYoloDetector {
     }
 
   private:
-    ncnn::Net net_;
+    std::unique_ptr<ncnn::Net> net_;
     std::string in_name_;
     std::string out_name_;
     std::string model_label_;
     int input_size_{640};
+    int num_threads_{2};
     std::mutex mu_;
 };
+
+fs::path resolve_custom_model_dir() {
+    if (const char* v = std::getenv("CUSTOM_MODEL_DIR"); v && *v) {
+        return fs::path(v);
+    }
+    if (fs::is_directory("/data")) {
+        return fs::path("/data/custom_model");
+    }
+    return fs::path("/tmp/custom_model");
+}
 
 struct Config {
     std::string host{"0.0.0.0"};
@@ -524,18 +553,45 @@ int main(int argc, char** argv) {
         return run_healthcheck(cfg.port);
     }
 
-    auto [param_path, bin_path] = resolve_model_files(cfg);
+    auto [default_param, default_bin] = resolve_model_files(cfg);
+    const fs::path custom_dir = resolve_custom_model_dir();
+    const fs::path custom_param = custom_dir / "model.ncnn.param";
+    const fs::path custom_bin = custom_dir / "model.ncnn.bin";
+    const fs::path custom_meta = custom_dir / "meta.json";
+
     NcnnYoloDetector detector;
-    if (!detector.load(param_path, bin_path, cfg.input_size, cfg.num_threads)) {
-        return 1;
+    bool loaded_custom = false;
+    if (fs::exists(custom_param) && fs::exists(custom_bin)) {
+        int custom_imgsz = cfg.input_size;
+        if (fs::exists(custom_meta)) {
+            try {
+                std::ifstream ifs(custom_meta);
+                const json meta = json::parse(ifs);
+                if (meta.contains("input_size") && meta["input_size"].is_number_integer()) {
+                    custom_imgsz = std::clamp(meta["input_size"].get<int>(), 160, 1280);
+                }
+            } catch (...) {
+            }
+        }
+        loaded_custom = detector.load(custom_param, custom_bin, custom_imgsz, cfg.num_threads);
+        if (!loaded_custom) {
+            std::cerr << "[WARN] Persisted custom model failed to load; falling back to default\n";
+        }
+    }
+    if (!loaded_custom) {
+        if (!detector.load(default_param, default_bin, cfg.input_size, cfg.num_threads)) {
+            return 1;
+        }
     }
 
     httplib::Server svr;
+    svr.set_payload_max_length(64 * 1024 * 1024);  // allow up to 64 MB custom model uploads
 
     auto health_handler = [&](const httplib::Request&, httplib::Response& res) {
         const json payload = {
             {"status", "ok"},
             {"model", detector.model_label()},
+            {"input_size", detector.input_size()},
             {"backend", "ncnn"},
             {"rss_mb", get_rss_mb()},
         };
@@ -543,6 +599,106 @@ int main(int argc, char** argv) {
     };
     svr.Get("/", health_handler);
     svr.Get("/health", health_handler);
+
+    // Hot-swap custom NCNN model (.param + .bin multipart upload)
+    svr.Post("/model", [&](const httplib::Request& req, httplib::Response& res) {
+        if (!req.has_file("param") || !req.has_file("bin")) {
+            res.status = 400;
+            res.set_content(
+                json{{"error", "Multipart upload must include both 'param' (.param) and 'bin' (.bin) files"}}.dump(),
+                "application/json");
+            return;
+        }
+        const auto param_file = req.get_file_value("param");
+        const auto bin_file = req.get_file_value("bin");
+        if (param_file.content.empty() || bin_file.content.empty()) {
+            res.status = 400;
+            res.set_content(json{{"error", "Uploaded param or bin file is empty"}}.dump(),
+                            "application/json");
+            return;
+        }
+        int new_imgsz = cfg.input_size;
+        if (req.has_param("input_size")) {
+            try {
+                new_imgsz = std::clamp(std::stoi(req.get_param_value("input_size")), 160, 1280);
+            } catch (...) {
+            }
+        } else if (req.has_file("input_size")) {
+            try {
+                new_imgsz = std::clamp(std::stoi(req.get_file_value("input_size").content), 160, 1280);
+            } catch (...) {
+            }
+        }
+
+        try {
+            fs::create_directories(custom_dir);
+            const fs::path tmp_param = custom_dir / "model.ncnn.param.tmp";
+            const fs::path tmp_bin = custom_dir / "model.ncnn.bin.tmp";
+            {
+                std::ofstream ofs(tmp_param, std::ios::binary | std::ios::trunc);
+                ofs.write(param_file.content.data(),
+                          static_cast<std::streamsize>(param_file.content.size()));
+            }
+            {
+                std::ofstream ofs(tmp_bin, std::ios::binary | std::ios::trunc);
+                ofs.write(bin_file.content.data(),
+                          static_cast<std::streamsize>(bin_file.content.size()));
+            }
+            // Validate & hot-swap before committing atomically
+            if (!detector.load(tmp_param, tmp_bin, new_imgsz, cfg.num_threads)) {
+                std::error_code ec;
+                fs::remove(tmp_param, ec);
+                fs::remove(tmp_bin, ec);
+                res.status = 400;
+                res.set_content(json{{"error", "Invalid NCNN model (.param/.bin failed to load)"}}.dump(),
+                                "application/json");
+                return;
+            }
+            fs::rename(tmp_param, custom_param);
+            fs::rename(tmp_bin, custom_bin);
+            {
+                std::ofstream ofs(custom_meta, std::ios::trunc);
+                ofs << json{{"input_size", new_imgsz}}.dump();
+            }
+            // Re-point label cleanly to committed path
+            detector.load(custom_param, custom_bin, new_imgsz, cfg.num_threads);
+            res.set_content(
+                json{
+                    {"status", "ok"},
+                    {"model", detector.model_label()},
+                    {"input_size", detector.input_size()},
+                    {"rss_mb", get_rss_mb()},
+                }
+                    .dump(),
+                "application/json");
+        } catch (const std::exception& e) {
+            res.status = 500;
+            res.set_content(json{{"error", e.what()}}.dump(), "application/json");
+        }
+    });
+
+    // Reset back to the bundled/configured default model
+    svr.Delete("/model", [&](const httplib::Request&, httplib::Response& res) {
+        std::error_code ec;
+        fs::remove(custom_param, ec);
+        fs::remove(custom_bin, ec);
+        fs::remove(custom_meta, ec);
+        if (!detector.load(default_param, default_bin, cfg.input_size, cfg.num_threads)) {
+            res.status = 500;
+            res.set_content(json{{"error", "Failed to reload default model"}}.dump(),
+                            "application/json");
+            return;
+        }
+        res.set_content(
+            json{
+                {"status", "ok"},
+                {"model", detector.model_label()},
+                {"input_size", detector.input_size()},
+                {"rss_mb", get_rss_mb()},
+            }
+                .dump(),
+            "application/json");
+    });
 
     svr.Post("/detect", [&](const httplib::Request& req, httplib::Response& res) {
         if (req.body.empty()) {
